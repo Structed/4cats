@@ -2,6 +2,7 @@
 ##
 ## Aufruf:
 ##   godot --headless --path . -- --playtest
+##   godot --headless --path . -- --playtest --suite=rescue|home|shop
 ##
 ## Die Konstanten-Tests in test_gameplay.gd pruefen nur Verhaeltnisse. Hier
 ## laeuft die echte Szene mit echter Physik: Der Spieler geht auf eine Katze zu,
@@ -42,17 +43,20 @@ func _run() -> void:
 	for argument in OS.get_cmdline_user_args():
 		if argument.begins_with("--suite="):
 			suite = argument.trim_prefix("--suite=")
-	if suite not in ["all", "home", "shop"]:
+	if suite not in ["all", "rescue", "home", "shop"]:
 		_check(false, "Unbekannte Spieltestsuite: %s" % suite)
-		_finish(null)
+		_finish()
 		return
-	if suite != "all":
-		if suite == "home":
-			await _run_home_test()
-		else:
-			await _run_shop_test()
-		_finish(null)
-		return
+	if suite in ["all", "rescue"]:
+		await _run_rescue_test()
+	if suite in ["all", "home"]:
+		await _run_home_test()
+	if suite in ["all", "shop"]:
+		await _run_shop_test()
+	_finish()
+
+
+func _run_rescue_test() -> void:
 	print("--- Spieltest: Katze einfangen ---")
 
 	var scene: PackedScene = load("res://scenes/rescue/rescue_level.tscn")
@@ -61,35 +65,42 @@ func _run() -> void:
 	await get_tree().process_frame
 	await get_tree().physics_frame
 
+	# Hunde raus aus dem Spiel: Ein Hund neben der Zielkatze haelt sie
+	# dauerhaft in Panik, und in der Gegenprobe wuerde er sie waehrend der
+	# Beruhigung erneut aufschrecken. Geprueft wird das Vertrauen, nicht das
+	# Glueck mit dem Zufallslevel.
+	for node in get_tree().get_nodes_in_group("dogs"):
+		node.queue_free()
+	await get_tree().process_frame
+
 	var player: Player = level.get_node("Player")
 	var cats := _find_cats(level)
 	_check(not cats.is_empty(), "Im Level sind Katzen vorhanden (%d)" % cats.size())
 
-	if cats.is_empty():
-		_finish(level)
-		return
+	var astar := _build_pathfinder(level)
+	var target := _closest_reachable_cat(astar, player, cats)
+	if not cats.is_empty():
+		_check(target != null, "Mindestens eine Katze ist zu Fuss erreichbar")
 
-	var target := _nearest_cat(level, player)
-	var start_distance := player.global_position.distance_to(target.global_position)
-	print("  Ziel: %s, Entfernung %.0f px, Scheu %.2f"
-		% [target.data.cat_name, start_distance, target.data.shyness])
+	if target != null:
+		var start_distance := player.global_position.distance_to(target.global_position)
+		var route := _find_path(astar, player.global_position, target.global_position)
+		print("  Ziel: %s, Entfernung %.0f px (Fussweg %d Kacheln), Scheu %.2f"
+			% [target.data.cat_name, start_distance, route.size(), target.data.shyness])
 
-	var caught := await _walk_to_and_catch(level, player, target)
+		var caught := await _walk_to_and_catch(astar, player, target)
 
-	_check(caught, "Der Spieler kann eine Katze einfangen")
-	_check(GameState.carried_cats.size() == 1, "Die Katze liegt danach im Tragekorb")
+		_check(caught, "Der Spieler kann eine Katze einfangen")
+		_check(GameState.carried_cats.size() == 1, "Die Katze liegt danach im Tragekorb")
 
-	# Einen Frame verstreichen lassen, damit die aufgehobene Katze wirklich
-	# aus dem Baum verschwunden ist.
-	await get_tree().process_frame
+		# Einen Frame verstreichen lassen, damit die aufgehobene Katze wirklich
+		# aus dem Baum verschwunden ist.
+		await get_tree().process_frame
 
-	await _test_sprint_scares(level, player)
+		await _test_sprint_scares(level, player)
 
 	level.queue_free()
 	await get_tree().process_frame
-	await _run_home_test()
-	await _run_shop_test()
-	_finish(null)
 
 
 func _run_home_test() -> void:
@@ -135,30 +146,76 @@ func _build_pathfinder(level: Node2D) -> AStarGrid2D:
 
 
 ## Liefert die Wegpunkte von `from` nach `to` als Weltkoordinaten, oder ein
-## leeres Array, wenn keine Kachel dort begehbar ist.
+## leeres Array, wenn es keinen Weg gibt.
 func _find_path(astar: AStarGrid2D, from: Vector2, to: Vector2) -> PackedVector2Array:
-	var from_cell := LevelGenerator.world_to_cell(from)
-	var to_cell := LevelGenerator.world_to_cell(to)
-	if astar.is_point_solid(from_cell) or astar.is_point_solid(to_cell):
-		return PackedVector2Array()
-	var path := astar.get_id_path(from_cell, to_cell)
+	var from_cell := _walkable_cell_at(astar, from)
+	var to_cell := _walkable_cell_at(astar, to)
 	var points := PackedVector2Array()
-	for cell in path:
+	if not _is_walkable(astar, from_cell) or not _is_walkable(astar, to_cell):
+		return points
+	for cell in astar.get_id_path(from_cell, to_cell):
 		points.append(LevelGenerator.cell_to_world(cell))
 	return points
+
+
+## Die begehbare Kachel, auf der eine Figur steht. Der Kollisionskoerper einer
+## Katze sitzt unterhalb ihres Ursprungs: steht sie direkt unter einer Hauswand,
+## liegt der Ursprung noch in der Hauskachel. Ohne Ausweichen auf die naechste
+## freie Nachbarkachel gaebe es dann keinen Weg, und der Spieler liefe bis zur
+## Zeitueberschreitung stur gegen die Wand.
+func _walkable_cell_at(astar: AStarGrid2D, position: Vector2) -> Vector2i:
+	var cell := LevelGenerator.world_to_cell(position)
+	if _is_walkable(astar, cell):
+		return cell
+	var best := cell
+	var best_distance := INF
+	for dy in range(-1, 2):
+		for dx in range(-1, 2):
+			var neighbour := cell + Vector2i(dx, dy)
+			var distance := LevelGenerator.cell_to_world(neighbour).distance_to(position)
+			if _is_walkable(astar, neighbour) and distance < best_distance:
+				best = neighbour
+				best_distance = distance
+	return best
+
+
+func _is_walkable(astar: AStarGrid2D, cell: Vector2i) -> bool:
+	return astar.is_in_boundsv(cell) and not astar.is_point_solid(cell)
+
+
+## Die Katze mit dem kuerzesten Fussweg, oder null. Die Luftlinie taugt dafuer
+## nicht: hinter einem Haeuserblock kann ein langer Umweg liegen, und eine
+## eingeschlossene Katze ist gar nicht erreichbar.
+func _closest_reachable_cat(astar: AStarGrid2D, player: Player, cats: Array[Cat]) -> Cat:
+	var best: Cat = null
+	var best_length := 0
+	for cat in cats:
+		var length := _find_path(astar, player.global_position, cat.global_position).size()
+		if length > 0 and (best == null or length < best_length):
+			best = cat
+			best_length = length
+	return best
 
 
 ## Geht auf die Katze zu, wartet auf Vertrauen und hebt sie auf. Die
 ## Wegfindung umgeht dabei Haeuser und Baeume, statt blind auf die Katze
 ## zuzulaufen.
-func _walk_to_and_catch(level: Node2D, player: Player, target: Cat) -> bool:
-	var astar := _build_pathfinder(level)
+func _walk_to_and_catch(astar: AStarGrid2D, player: Player, target: Cat) -> bool:
 	var elapsed := 0.0
 	var max_trust := 0.0
 	var closest := INF
 	var reported := false
 	var path: PackedVector2Array = []
 	var path_age := 0.0
+
+	# Nur fuer die Diagnose bei einer Zeitueberschreitung.
+	var walked := 0.0
+	var stuck := 0.0
+	var without_path := 0.0
+	var flights := 0
+	var startles := 0
+	var was_fleeing := false
+	var was_stunned := false
 
 	while elapsed < TIMEOUT:
 		if not is_instance_valid(target) or target.is_queued_for_deletion():
@@ -167,8 +224,9 @@ func _walk_to_and_catch(level: Node2D, player: Player, target: Cat) -> bool:
 		var to_cat := target.global_position - player.global_position
 		var distance := to_cat.length()
 		closest = minf(closest, distance)
+		var approaching := distance > Cat.TRUST_RADIUS * 0.55
 
-		if distance <= Cat.TRUST_RADIUS * 0.55:
+		if not approaching:
 			# Nah genug -- stehen bleiben und Vertrauen aufbauen lassen.
 			_release_movement()
 			path.clear()
@@ -183,13 +241,28 @@ func _walk_to_and_catch(level: Node2D, player: Player, target: Cat) -> bool:
 				path.remove_at(0)
 
 			if path.is_empty():
-				# Keine Wegfindung moeglich (z. B. direkt am Rand) -- direkt zusteuern.
+				# Keine Wegfindung moeglich -- direkt zusteuern.
+				without_path += 1.0 / TICKS_PER_SECOND
 				_press_towards(to_cat)
 			else:
 				_press_towards(path[0] - player.global_position)
 
+		var last_position := player.global_position
 		await get_tree().physics_frame
 		elapsed += 1.0 / TICKS_PER_SECOND
+
+		var step := player.global_position.distance_to(last_position)
+		walked += step
+		if approaching and step < 0.2:
+			stuck += 1.0 / TICKS_PER_SECOND
+		var fleeing := target.state == Cat.State.FLEE
+		if fleeing and not was_fleeing:
+			flights += 1
+		was_fleeing = fleeing
+		var stunned := player.is_stunned()
+		if stunned and not was_stunned:
+			startles += 1
+		was_stunned = stunned
 
 		max_trust = maxf(max_trust, target.trust)
 		if target.is_catchable():
@@ -204,19 +277,12 @@ func _walk_to_and_catch(level: Node2D, player: Player, target: Cat) -> bool:
 	printerr("  Zeitueberschreitung nach %.0f s" % TIMEOUT)
 	printerr("  naechste Annaeherung %.0f px (noetig: %.0f), hoechstes Vertrauen %.2f, Zustand %d"
 		% [closest, Cat.TRUST_RADIUS, max_trust, target.state])
-	printerr("  Hunde in der Naehe: %d" % _dogs_near(target, Dog.SCARE_RADIUS * 1.5))
+	printerr("  gelaufen %.0f px, davon %.1f s festgesteckt; %.1f s ohne Weg zur Katze"
+		% [walked, stuck, without_path])
+	# Hunde sind aus dem Spiel -- erschrecken koennen den Spieler nur Autos.
+	printerr("  Katze %d-mal geflohen; Spieler %d-mal von Autos erschreckt, jetzt benommen: %s"
+		% [flights, startles, player.is_stunned()])
 	return false
-
-
-## Zaehlt Hunde im Umkreis -- ein danebenstehender Hund haelt eine Katze
-## dauerhaft in Panik und macht sie damit unfangbar.
-func _dogs_near(cat: Cat, radius: float) -> int:
-	var count := 0
-	for node in cat.get_tree().get_nodes_in_group("dogs"):
-		var dog := node as Node2D
-		if dog != null and dog.global_position.distance_to(cat.global_position) < radius:
-			count += 1
-	return count
 
 
 func _wait_seconds(seconds: float) -> void:
@@ -233,13 +299,6 @@ func _test_sprint_scares(level: Node2D, player: Player) -> void:
 	if target == null:
 		_check(false, "Fuer die Gegenprobe ist noch eine Katze da")
 		return
-
-	# Hunde raus aus dem Spiel: sie sollen hier nicht querschiessen und die
-	# Katze zufaellig ein zweites Mal aufschrecken, waehrend wir auf die
-	# Beruhigung warten.
-	for node in level.get_tree().get_nodes_in_group("dogs"):
-		node.queue_free()
-	await get_tree().process_frame
 
 	# Direkt neben die Katze setzen und lossprinten -- auf einer begehbaren
 	# Kachel, sonst kommt der Spieler nie auf Sprinttempo.
@@ -335,9 +394,7 @@ func _nearest_cat(level: Node, player: Player) -> Cat:
 	return nearest
 
 
-func _finish(level: Node) -> void:
-	if is_instance_valid(level):
-		level.queue_free()
+func _finish() -> void:
 	print("")
 	if _failures.is_empty():
 		print("Spieltest bestanden.")
