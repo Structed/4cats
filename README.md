@@ -593,6 +593,7 @@ pwsh tools\godot.ps1 --headless --path . -- --test --suite=texts
 pwsh tools/godot.ps1 --headless --path . -- --playtest
 
 # Einzelne echte Spielabläufe gezielt ausführen
+pwsh tools\godot.ps1 --headless --path . -- --playtest --suite=rescue
 pwsh tools\godot.ps1 --headless --path . -- --playtest --suite=home
 pwsh tools\godot.ps1 --headless --path . -- --playtest --suite=shop
 
@@ -677,6 +678,13 @@ lädt das echte Level und lässt den Spieler mit echter Physik eine Katze
 einfangen. Reine Konstanten-Tests hätten den ursprünglichen Fehler nicht
 gefunden – dass der Spieler schneller lief als das Ruhe-Limit der Katzen und
 damit *jede* Katze sofort floh.
+
+Damit das Ergebnis nicht vom Zufallsviertel abhängt, nimmt der Spieltest die
+Katze mit dem kürzesten Fußweg, umgeht Häuser und Bäume per Wegfindung und
+nimmt die Hunde vorher aus dem Spiel – geprüft wird das Vertrauen, nicht das
+Glück. Wer am Level-Generator oder an der Rettung arbeitet, lässt
+`--suite=rescue` am besten mehrfach hintereinander laufen; ein einzelner Lauf
+sieht nur ein einziges Viertel.
 
 Der **Linter** ist nötig, weil Godot Parse-Fehler erst meldet, wenn ein Skript
 zur Laufzeit gebraucht wird. Er übersetzt jede Datei einzeln mit
